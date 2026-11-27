@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""
+update_views.py - builds views.json (the "Most viewed" order on theMINIATURES.eu)
+from GoatCounter statistics and uploads it to the web server by FTP.
+
+Runs every day on GitHub Actions (see .github/workflows/update-views.yml).
+All private values come from GitHub repository secrets, never from this file:
+  GC_TOKEN   GoatCounter API token with "Read statistics"
+  FTP_HOST   e.g. ftp.theminiatures.eu
+  FTP_USER   FTP user name
+  FTP_PASS   FTP password
+  FTP_DIR    folder for views.json, e.g. www (leave empty if FTP opens directly in www)
+"""
+import io, json, os, re, sys, time, ftplib, urllib.error, urllib.request
+from datetime import datetime, timedelta, timezone
+
+SITE     = os.environ.get("GC_SITE", "https://theminiatures.goatcounter.com").strip().rstrip("/")
+TOKEN    = os.environ.get("GC_TOKEN", "").strip()
+START    = os.environ.get("GC_START", "2026-01-01T00:00:00Z").strip()
+FTP_HOST = re.sub(r"^ftps?://", "", os.environ.get("FTP_HOST", "").strip()).rstrip("/")
+FTP_USER = os.environ.get("FTP_USER", "").strip()
+FTP_PASS = os.environ.get("FTP_PASS", "")
+FTP_DIR  = os.environ.get("FTP_DIR", "").strip().strip("/")
+OUT      = "views.json"
+MODEL_RE = re.compile(r"model/(.+)$")
+
+
+def fail(msg):
+    print("ERROR: " + msg)
+    sys.exit(1)
+
+
+def api(path):
+    """GET a GoatCounter API path. Returns parsed JSON, or None for 400/404."""
+    req = urllib.request.Request(SITE + path, headers={
+        "Authorization": "Bearer " + TOKEN,
+        "Content-Type": "application/json",
+        "User-Agent": "theminiatures-views/1.0",
+    })
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 404):
+                return None
+            if e.code in (401, 403):
+                fail("GoatCounter token not accepted (HTTP %d). Check the GC_TOKEN secret and its 'Read statistics' permission." % e.code)
+            if e.code == 429 or e.code >= 500:
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise
+        except urllib.error.URLError:
+            time.sleep(5 * (attempt + 1))
+    fail("GoatCounter did not answer: " + path)
+
+
+def model_id(path):
+    m = MODEL_RE.search(path or "")
+    return urllib.request.unquote(m.group(1)) if m else None
+
+
+def main():
+    for name, val in (("GC_TOKEN", TOKEN), ("FTP_HOST", FTP_HOST), ("FTP_USER", FTP_USER), ("FTP_PASS", FTP_PASS)):
+        if not val:
+            fail("Secret %s is missing. Add it under Settings > Secrets and variables > Actions." % name)
+
+    if api("/api/v0/me") is None:
+        fail("Token check failed. Check GC_TOKEN.")
+    print("GoatCounter token OK.")
+
+    # 1) all tracked paths that belong to miniatures
+    model_paths, total, samples = {}, 0, []
+    for attempt in range(2):
+        after = 0
+        while True:
+            r = api("/api/v0/paths?limit=200" + ("&after=%d" % after if after else ""))
+            if not r:
+                break
+            for p in r.get("paths") or []:
+                total += 1
+                if len(samples) < 8:
+                    samples.append(p.get("path"))
+                mid = model_id(p.get("path"))
+                if mid:
+                    model_paths[str(p["id"])] = mid
+                after = int(p["id"])
+            time.sleep(0.3)
+            if not r.get("more"):
+                break
+        if total:
+            break
+        time.sleep(20)
+    print("Found %d tracked pages, %d of them are miniatures." % (total, len(model_paths)))
+    if not model_paths:
+        fail("No miniature views found, so views.json was NOT uploaded. Example pages: %s" % samples)
+
+    # 2) view counts: batches of 50 (comma-separated), falling back to one path per request
+    end = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:00:00Z")
+    base = "/api/v0/stats/hits?start=%s&end=%s" % (START, end)
+    views = {}
+
+    def add_hits(r):
+        got = 0
+        for h in (r or {}).get("hits") or []:
+            got += 1
+            mid = model_paths.get(str(h.get("path_id"))) or model_id(h.get("path"))
+            n = int(h.get("count") or h.get("count_unique") or 0)
+            if mid and n > 0:
+                views[mid] = n
+        return got
+
+    ids = list(model_paths)
+    single = False
+    for i in range(0, len(ids), 50):
+        batch = ids[i:i + 50]
+        if not single:
+            got = add_hits(api(base + "&limit=100&include_paths=" + ",".join(batch)))
+            if len(batch) > 1 and got <= 1:
+                single = True
+                print("Reading views one page at a time...")
+            time.sleep(0.3)
+        if single:
+            for b in batch:
+                add_hits(api(base + "&limit=5&include_paths=" + b))
+                time.sleep(0.3)
+
+    data = json.dumps({"generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "views": views},
+                      separators=(",", ":")).encode("utf-8")
+    with open(OUT, "wb") as f:
+        f.write(data)
+    print("Built %s with %d miniatures." % (OUT, len(views)))
+
+    # 3) upload: encrypted FTPS first, then plain FTP (like most FTP programs)
+    host, port = FTP_HOST, 21
+    if ":" in host:
+        host, port = host.rsplit(":", 1)
+        port = int(port)
+    errors = []
+    for tls in (True, False):
+        kind = "FTPS" if tls else "FTP"
+        try:
+            ftp = ftplib.FTP_TLS(timeout=60) if tls else ftplib.FTP(timeout=60)
+            ftp.connect(host, port)
+            ftp.login(FTP_USER, FTP_PASS)
+            if tls:
+                ftp.prot_p()
+            ftp.set_pasv(True)
+            if FTP_DIR:
+                ftp.cwd(FTP_DIR)
+            ftp.storbinary("STOR " + OUT, io.BytesIO(data))
+            try:
+                ftp.quit()
+            except Exception:
+                pass
+            print("Uploaded %s to %s/%s (%s)." % (OUT, host, FTP_DIR, kind))
+            return
+        except Exception as e:
+            errors.append("%s: %s" % (kind, e))
+    fail("FTP upload failed. " + " | ".join(errors))
+
+
+if __name__ == "__main__":
+    main()
