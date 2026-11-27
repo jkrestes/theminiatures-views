@@ -30,22 +30,44 @@ def fail(msg):
     sys.exit(1)
 
 
+class KeepAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """Python normally drops the Authorization header when a server redirects; keep it."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and req.get_header("Authorization"):
+            new.add_unredirected_header("Authorization", req.get_header("Authorization"))
+        return new
+
+
+OPENER = urllib.request.build_opener(KeepAuthRedirect)
+
+
 def api(path):
     """GET a GoatCounter API path. Returns parsed JSON, or None for 400/404."""
     req = urllib.request.Request(SITE + path, headers={
         "Authorization": "Bearer " + TOKEN,
         "Content-Type": "application/json",
-        "User-Agent": "theminiatures-views/1.0",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (compatible; theminiatures-views/1.1)",
     })
     for attempt in range(5):
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with OPENER.open(req, timeout=60) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             if e.code in (400, 404):
                 return None
             if e.code in (401, 403):
-                fail("GoatCounter token not accepted (HTTP %d). Check the GC_TOKEN secret and its 'Read statistics' permission." % e.code)
+                body = ""
+                try:
+                    body = e.read().decode("utf-8", "replace")[:300]
+                except Exception:
+                    pass
+                print("GoatCounter answered HTTP %d for %s" % (e.code, e.geturl()))
+                print("GoatCounter message: %s" % body)
+                print("Token length received from the GC_TOKEN secret: %d characters (no spaces: %s)"
+                      % (len(TOKEN), " " not in TOKEN))
+                fail("GoatCounter token not accepted. Check the GC_TOKEN secret and its 'Read statistics' permission.")
             if e.code == 429 or e.code >= 500:
                 time.sleep(5 * (attempt + 1))
                 continue
