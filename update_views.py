@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 update_views.py - builds views.json (the "Most viewed" order on theMINIATURES.eu)
-from GoatCounter statistics and uploads it to the web server by FTP.
+from GoatCounter statistics and fx.json (daily EUR/CZK rate of the Czech National Bank)
+and uploads both to the web server by FTP.
 
 Runs every day on GitHub Actions (see .github/workflows/update-views.yml).
 All private values come from GitHub repository secrets, never from this file:
@@ -77,6 +78,65 @@ def api(path):
     fail("GoatCounter did not answer: " + path)
 
 
+def fetch_fx():
+    """Daily EUR/CZK rate: Czech National Bank first, ECB (frankfurter.app) as backup."""
+    try:
+        req = urllib.request.Request("https://www.cnb.cz/en/financial-markets/foreign-exchange-market/central-bank-exchange-rate-fixing/central-bank-exchange-rate-fixing/daily.txt",
+                                     headers={"User-Agent": "Mozilla/5.0 (compatible; theminiatures-fx/1.0)"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            lines = r.read().decode("utf-8", "replace").splitlines()
+        date = lines[0].split("#")[0].strip() if lines else ""
+        for ln in lines:
+            parts = ln.split("|")
+            if len(parts) == 5 and parts[3].strip() == "EUR":
+                rate = float(parts[4].replace(",", ".")) / float(parts[2].replace(",", "."))
+                if 15 < rate < 40:
+                    return {"date": date, "source": "CNB", "eur_czk": round(rate, 4)}
+    except Exception as e:
+        print("CNB rate not available (%s), trying ECB..." % e)
+    try:
+        req = urllib.request.Request("https://api.frankfurter.app/latest?from=EUR&to=CZK",
+                                     headers={"User-Agent": "Mozilla/5.0 (compatible; theminiatures-fx/1.0)"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            d = json.load(r)
+        rate = float(d["rates"]["CZK"])
+        if 15 < rate < 40:
+            return {"date": d.get("date", ""), "source": "ECB", "eur_czk": round(rate, 4)}
+    except Exception as e:
+        print("ECB rate not available either (%s)." % e)
+    return None
+
+
+def upload(name, data):
+    """Upload one file: encrypted FTPS first, then plain FTP (like most FTP programs)."""
+    host, port = FTP_HOST, 21
+    if ":" in host:
+        host, port = host.rsplit(":", 1)
+        port = int(port)
+    errors = []
+    for tls in (True, False):
+        kind = "FTPS" if tls else "FTP"
+        try:
+            ftp = ftplib.FTP_TLS(timeout=60) if tls else ftplib.FTP(timeout=60)
+            ftp.connect(host, port)
+            ftp.login(FTP_USER, FTP_PASS)
+            if tls:
+                ftp.prot_p()
+            ftp.set_pasv(True)
+            if FTP_DIR:
+                ftp.cwd(FTP_DIR)
+            ftp.storbinary("STOR " + name, io.BytesIO(data))
+            try:
+                ftp.quit()
+            except Exception:
+                pass
+            print("Uploaded %s (%s)." % (name, kind))
+            return
+        except Exception as e:
+            errors.append("%s: %s" % (kind, e))
+    fail("FTP upload of %s failed. %s" % (name, " | ".join(errors)))
+
+
 def model_id(path):
     m = MODEL_RE.search(path or "")
     return urllib.request.unquote(m.group(1)) if m else None
@@ -86,6 +146,15 @@ def main():
     for name, val in (("GC_TOKEN", TOKEN), ("FTP_HOST", FTP_HOST), ("FTP_USER", FTP_USER), ("FTP_PASS", FTP_PASS)):
         if not val:
             fail("Secret %s is missing. Add it under Settings > Secrets and variables > Actions." % name)
+
+    # exchange rate first, so it is updated even if the view statistics fail
+    fx = fetch_fx()
+    if fx:
+        fx["updated"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        print("EUR/CZK %s (%s %s)" % (fx["eur_czk"], fx["source"], fx["date"]))
+        upload("fx.json", json.dumps(fx, separators=(",", ":")).encode("utf-8"))
+    else:
+        print("WARNING: no exchange rate available today, fx.json was not changed.")
 
     if api("/api/v0/me") is None:
         fail("Token check failed. Check GC_TOKEN.")
@@ -153,33 +222,7 @@ def main():
         f.write(data)
     print("Built %s with %d miniatures." % (OUT, len(views)))
 
-    # 3) upload: encrypted FTPS first, then plain FTP (like most FTP programs)
-    host, port = FTP_HOST, 21
-    if ":" in host:
-        host, port = host.rsplit(":", 1)
-        port = int(port)
-    errors = []
-    for tls in (True, False):
-        kind = "FTPS" if tls else "FTP"
-        try:
-            ftp = ftplib.FTP_TLS(timeout=60) if tls else ftplib.FTP(timeout=60)
-            ftp.connect(host, port)
-            ftp.login(FTP_USER, FTP_PASS)
-            if tls:
-                ftp.prot_p()
-            ftp.set_pasv(True)
-            if FTP_DIR:
-                ftp.cwd(FTP_DIR)
-            ftp.storbinary("STOR " + OUT, io.BytesIO(data))
-            try:
-                ftp.quit()
-            except Exception:
-                pass
-            print("Uploaded %s to %s/%s (%s)." % (OUT, host, FTP_DIR, kind))
-            return
-        except Exception as e:
-            errors.append("%s: %s" % (kind, e))
-    fail("FTP upload failed. " + " | ".join(errors))
+    upload(OUT, data)
 
 
 if __name__ == "__main__":
